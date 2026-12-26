@@ -7,23 +7,15 @@
  *   - FreeBSD / NetBSD / OpenBSD / DragonFly  POSIX + AVX2 (x86 only)
  *   - Windows (x64)                           Win32 + AVX2 (/arch:AVX2)
  *
- * Build:
- *   # Linux / macOS / BSD (GCC or Clang, recommended):
- *   cc -O3 -march=haswell -mtune=haswell -flto -funroll-loops \
- *      -fomit-frame-pointer -fno-plt -pthread -o tessera tessera.c
+ * Build (MSYS2 UCRT64 / GCC, x64):
+ *   cc -O3 -march=native -mtune=native -flto=auto -funroll-loops \
+ *      -fomit-frame-pointer -DNDEBUG -o tessera.exe tessera.c
  *
- *   # Windows (MinGW-w64, x64):
- *   cc -O3 -march=haswell -mtune=haswell -flto -funroll-loops \
- *      -fomit-frame-pointer -o tessera.exe tessera.c
- *
- *   # Windows (MSVC x64, requires VS 2022 17.3+ for C11 atomics):
- *   cl /O2 /arch:AVX2 /fp:precise /std:c17 /GL tessera.c
+ * Build (Linux / macOS / BSD):
+ *   cc -O3 -march=native -mtune=native -flto=auto -funroll-loops \
+ *      -fomit-frame-pointer -DNDEBUG -pthread -o tessera tessera.c
  *
  * Define -DTESSERA_MERGE_MASTER=0 to skip the merged master array.
- *
- * POSIX note: every abstraction below expands to the exact same builtins
- * as the original on GCC/Clang, so the POSIX fast path is byte-for-byte
- * identical in machine code.
  *
  * Usage:
  *   ./tessera <file> [iterations] [threads]
@@ -31,7 +23,6 @@
 
 /* ================================================================= */
 /*  Platform & compiler detection                                    */
-/*  (done FIRST so _GNU_SOURCE is visible before any system header)  */
 /* ================================================================= */
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -73,7 +64,6 @@
   #define TESSERA_GCC_LIKE  0
 #endif
 
-/* Linux needs _GNU_SOURCE for MADV_HUGEPAGE. */
 #if TESSERA_LINUX
   #define _GNU_SOURCE
 #endif
@@ -123,10 +113,6 @@
 
 /* ================================================================= */
 /*  Compiler attribute / intrinsic portability                        */
-/*                                                                    */
-/*  On GCC/Clang these all expand to the EXACT same tokens as the     */
-/*  original code used inline — no extra indirection, no wrapper      */
-/*  calls, identical machine code on POSIX.                            */
 /* ================================================================= */
 
 #if TESSERA_GCC_LIKE
@@ -149,7 +135,6 @@
       unsigned long r; _BitScanReverse64(&r, x); return (int)r;
   }
 #else
-  /* Generic C fallback (also handles oddball compilers). */
   #define ALWAYS_INLINE      inline
   #define LIKELY(x)          (x)
   #define UNLIKELY(x)        (x)
@@ -170,10 +155,6 @@
 
 /* ================================================================= */
 /*  Cross-platform threading primitives                               */
-/*                                                                    */
-/*  POSIX uses pthread (original code, unchanged).                    */
-/*  Windows uses SRWLOCK + CONDITION_VARIABLE + CreateThread — all    */
-/*  user-mode, kernel-light, and zero-allocation.                    */
 /* ================================================================= */
 
 #if TESSERA_POSIX
@@ -249,7 +230,6 @@ static int map_file(MappedFile *m, const char *path) {
     }
     m->size = (size_t)st.st_size;
     if (m->size == 0) {
-        /* mmap of zero bytes fails — accept empty file as NULL. */
         return 0;
     }
     m->data = mmap(NULL, m->size, PROT_READ, MAP_PRIVATE, m->fd, 0);
@@ -292,10 +272,9 @@ static int map_file(MappedFile *m, const char *path) {
         m->hFile = INVALID_HANDLE_VALUE;
         return -1;
     }
-    /* Prefault: touch every page so subsequent reads are warm. */
     if (m->size) {
         volatile char sink = 0;
-        size_t step = 1u << 12; /* 4 KiB */
+        size_t step = 1u << 12;
         char *base = (char *)m->data;
         for (size_t i = 0; i < m->size; i += step) sink = base[i];
     }
@@ -380,8 +359,7 @@ static void arena_grow(Arena *a, size_t need) {
     a->tail       = c;
 }
 
-static ALWAYS_INLINE void *arena_alloc(Arena *a, size_t n) {
-    n = (n + 15) & ~(size_t)15;
+static void *arena_alloc_slow(Arena *a, size_t n) {
     ArenaChunk *c = a->current;
     while (c) {
         if (c->used + n <= c->cap) break;
@@ -395,6 +373,17 @@ static ALWAYS_INLINE void *arena_alloc(Arena *a, size_t n) {
     c->used += n;
     a->current = c;
     return p;
+}
+
+static ALWAYS_INLINE void *arena_alloc(Arena *a, size_t n) {
+    n = (n + 15) & ~(size_t)15;
+    ArenaChunk *c = a->current;
+    if (LIKELY(c->used + n <= c->cap)) {
+        void *p = c->data + c->used;
+        c->used += n;
+        return p;
+    }
+    return arena_alloc_slow(a, n);
 }
 
 static void arena_reset(Arena *a) {
@@ -414,11 +403,6 @@ static void arena_destroy(Arena *a) {
 
 /* ================================================================= */
 /*  Data model — 24-byte Entry                                       */
-/*                                                                   */
-/*  key  : 8 bytes  pointer into the mmap'd file (or into a stack    */
-/*                  buffer for the synthetic "<name>" case)          */
-/*  v    : 8 bytes  payload (int64 / double / pointer / Table*)      */
-/*  meta : 8 bytes  packed (key_len:24, s_len:24, type:8, flags:8)   */
 /* ================================================================= */
 
 typedef enum {
@@ -480,6 +464,8 @@ typedef struct {
     int         errors;
     int         root_fixed;
 
+    const char *chunk_end;
+
     uint32_t    start_depth;
     uint32_t    virtual_depth;
     int         outside_range;
@@ -496,27 +482,34 @@ static void table_prealloc(Table *t, uint32_t cap) {
     t->count   = 0;
 }
 
-static ALWAYS_INLINE Entry *table_append(Parser *P, Table *t) {
-    if (UNLIKELY(t->count == t->cap)) {
-        if (t == P->root && P->root_fixed) {
-            P->errors++;
-            return &t->entries[0];
-        }
-        uint32_t nc = t->cap ? t->cap * 2 : 8;
-        if (t == P->root) {
-            t->entries = (Entry *)realloc(t->entries,
-                                          (size_t)nc * sizeof(Entry));
-            P->root_owned = t->entries;
-        } else {
-            Entry *ne = (Entry *)arena_alloc(&P->arena,
-                                             (size_t)nc * sizeof(Entry));
-            if (t->count) memcpy(ne, t->entries,
-                                 (size_t)t->count * sizeof(Entry));
-            t->entries = ne;
-        }
-        t->cap = nc;
+static Entry *table_append_slow(Parser *P, Table *t) {
+    if (t == P->root && P->root_fixed) {
+        P->errors++;
+        return &t->entries[0];
     }
+    uint32_t nc = t->cap ? t->cap * 2 : 8;
+    if (t == P->root) {
+        t->entries = (Entry *)realloc(t->entries,
+                                      (size_t)nc * sizeof(Entry));
+        P->root_owned = t->entries;
+    } else {
+        Entry *ne = (Entry *)arena_alloc(&P->arena,
+                                         (size_t)nc * sizeof(Entry));
+        if (t->count) memcpy(ne, t->entries,
+                             (size_t)t->count * sizeof(Entry));
+        t->entries = ne;
+    }
+    t->cap = nc;
     return &t->entries[t->count++];
+}
+
+static ALWAYS_INLINE Entry *table_append(Parser *P, Table *t) {
+    uint32_t c = t->count;
+    if (LIKELY(c < t->cap)) {
+        t->count = c + 1;
+        return &t->entries[c];
+    }
+    return table_append_slow(P, t);
 }
 
 /* ---- Stack ops ---- */
@@ -544,11 +537,62 @@ static inline void pop_and_insert(Parser *P) {
 /*  Scalar parsers                                                   */
 /* ================================================================= */
 
-static ALWAYS_INLINE bool parse_i64(const char *p, size_t n, int64_t *out) {
+#if HAVE_AVX2
+/*
+ * Parse 1..8 ASCII digits from p.  The load is 8 bytes and requires
+ * at least 8 readable bytes at p.  Returns:
+ *   >= 0 : value
+ *   -1   : invalid character
+ *   -2   : not enough readable bytes at p
+ */
+static ALWAYS_INLINE int64_t parse_digits_le8(const char *p, size_t n,
+                                              const char *safe_end) {
+    if (UNLIKELY((size_t)(safe_end - p) < 8)) return -2;
+
+    uint64_t x = *(const uint64_t *)(const void *)p;
+    size_t sh  = (8 - n) * 8;
+    uint64_t pad = 0x3030303030303030ULL & ((1ULL << sh) - 1);
+    uint64_t w = (x << sh) | pad;
+    uint64_t d = w - 0x3030303030303030ULL;
+
+    __m128i dv = _mm_cvtsi64_si128((long long)d);
+    __m128i over = _mm_subs_epu8(dv, _mm_set1_epi8(9));
+    if (UNLIKELY(_mm_movemask_epi8(
+                     _mm_cmpeq_epi8(over, _mm_setzero_si128())) != 0xFFFF))
+        return -1;
+
+    __m128i pairs = _mm_maddubs_epi16(dv, _mm_set1_epi16(0x010A));
+    __m128i halves = _mm_madd_epi16(
+        pairs, _mm_set_epi16(0, 0, 0, 0, 1, 100, 1, 100));
+    int f4 = _mm_cvtsi128_si32(halves);
+    int l4 = _mm_extract_epi32(halves, 1);
+    return (int64_t)(f4 * 10000 + l4);
+}
+#endif
+
+static ALWAYS_INLINE bool parse_i64(const char *p, size_t n, int64_t *out,
+                                    const char *safe_end) {
     if (!n) return false;
     bool neg = false;
     if (*p == '-')      { neg = true; p++; n--; if (!n) return false; }
     else if (*p == '+') { p++; n--; if (!n) return false; }
+
+#if HAVE_AVX2
+    if (LIKELY(n <= 8)) {
+        int64_t v = parse_digits_le8(p, n, safe_end);
+        if (LIKELY(v >= 0)) { *out = neg ? -v : v; return true; }
+        if (v == -1) return false;
+    } else {
+        while (n > 1 && *p == '0') { p++; n--; }
+        if (n <= 8) {
+            int64_t v = parse_digits_le8(p, n, safe_end);
+            if (LIKELY(v >= 0)) { *out = neg ? -v : v; return true; }
+            if (v == -1) return false;
+        }
+    }
+#endif
+
+    if (UNLIKELY(n > 19)) return false;
     uint64_t v = 0;
     for (size_t i = 0; i < n; i++) {
         unsigned c = (unsigned)((unsigned char)p[i] - '0');
@@ -558,6 +602,12 @@ static ALWAYS_INLINE bool parse_i64(const char *p, size_t n, int64_t *out) {
     *out = neg ? (int64_t)(0 - v) : (int64_t)v;
     return true;
 }
+
+static const double POW10[23] = {
+    1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,
+    1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+    1e20, 1e21, 1e22,
+};
 
 static bool parse_f64(const char *p, size_t n, double *out) {
     if (!n) return false;
@@ -575,14 +625,15 @@ static bool parse_f64(const char *p, size_t n, double *out) {
     if (i < n && p[i] == '.') {
         i++;
         uint64_t fp = 0;
-        double   scale = 1.0;
+        size_t   fdigits = 0;
         while (i < n && (unsigned)((unsigned char)p[i] - '0') <= 9) {
             fp = fp * 10 + (uint64_t)(p[i] - '0');
-            scale *= 10.0;
+            fdigits++;
             i++; any = true;
         }
         if (i != n) goto fallback;
-        double v = (double)ip + (double)fp / scale;
+        if (fdigits > 22) goto fallback;
+        double v = (double)ip + (double)fp / POW10[fdigits];
         *out = neg ? -v : v;
         return any;
     }
@@ -641,7 +692,7 @@ static int base64_decode(const char *p, size_t n, Arena *a, const char **out) {
         int8_t a1 = B64[(uint8_t)p[i + 1]];
         int8_t a2 = B64[(uint8_t)p[i + 2]];
         int8_t a3 = B64[(uint8_t)p[i + 3]];
-        if ((a0 | a1 | a2 | a3) < 0) return -1;
+        if (UNLIKELY((a0 | a1 | a2 | a3) < 0)) return -1;
         buf[j++] = (char)((a0 << 2) | (a1 >> 4));
         buf[j++] = (char)(((a1 & 0xF) << 4) | (a2 >> 2));
         buf[j++] = (char)(((a2 & 0x3) << 6) | a3);
@@ -650,7 +701,7 @@ static int base64_decode(const char *p, size_t n, Arena *a, const char **out) {
         int8_t a0 = rem > 0 ? B64[(uint8_t)p[full    ]] : 0;
         int8_t a1 = rem > 1 ? B64[(uint8_t)p[full + 1]] : 0;
         int8_t a2 = rem > 2 ? B64[(uint8_t)p[full + 2]] : 0;
-        if ((a0 | a1 | a2) < 0) return -1;
+        if (UNLIKELY((a0 | a1 | a2) < 0)) return -1;
         buf[j++] = (char)((a0 << 2) | (a1 >> 4));
         if (rem >= 3) buf[j++] = (char)(((a1 & 0xF) << 4) | (a2 >> 2));
     }
@@ -708,18 +759,20 @@ static bool unescape_default(const char *p, size_t n, Arena *a,
 /*  Field dispatch                                                   */
 /* ================================================================= */
 
-static ALWAYS_INLINE void handle_field(Parser *P, Table *cur,
-                                       const char *key, uint32_t key_len,
-                                       const char *vt,  uint32_t vt_len,
-                                       const char *val, uint32_t val_len) {
-    if (UNLIKELY(vt_len != 1)) { P->errors++; return; }
+static ALWAYS_INLINE void handle_field_char(Parser *P, Table *cur,
+                                            const char *key, uint32_t key_len,
+                                            char ty,
+                                            const char *val, uint32_t val_len,
+                                            bool has_bs) {
     if (UNLIKELY(key_len > E_META_LEN_MAX)) { P->errors++; return; }
 
     Entry *e;
-    switch (vt[0]) {
+    switch (ty) {
     case 'i': {
         int64_t iv;
-        if (!parse_i64(val, val_len, &iv)) { P->errors++; return; }
+        if (UNLIKELY(!parse_i64(val, val_len, &iv, P->chunk_end))) {
+            P->errors++; return;
+        }
         e = table_append(P, cur);
         e->key = key;
         e->v.i = iv;
@@ -728,7 +781,9 @@ static ALWAYS_INLINE void handle_field(Parser *P, Table *cur,
     }
     case 'f': {
         double dv;
-        if (!parse_f64(val, val_len, &dv)) { P->errors++; return; }
+        if (UNLIKELY(!parse_f64(val, val_len, &dv))) {
+            P->errors++; return;
+        }
         e = table_append(P, cur);
         e->key = key;
         e->v.f = dv;
@@ -741,9 +796,9 @@ static ALWAYS_INLINE void handle_field(Parser *P, Table *cur,
         if (sl >= 2 && s[0] == '"' && s[sl - 1] == '"') { s++; sl -= 2; }
         const char *out;
         size_t      ol;
-        if (LIKELY(memchr(s, '\\', sl) == NULL)) {
+        if (LIKELY(!has_bs)) {
             out = s; ol = sl;
-        } else if (!unescape_default(s, sl, &P->arena, &out, &ol)) {
+        } else if (UNLIKELY(!unescape_default(s, sl, &P->arena, &out, &ol))) {
             P->errors++; return;
         }
         if (UNLIKELY(ol > E_META_LEN_MAX)) {
@@ -758,7 +813,7 @@ static ALWAYS_INLINE void handle_field(Parser *P, Table *cur,
     case 'b': {
         const char *out;
         int ol = base64_decode(val, val_len, &P->arena, &out);
-        if (ol < 0) { P->errors++; return; }
+        if (UNLIKELY(ol < 0)) { P->errors++; return; }
         if (UNLIKELY((uint32_t)ol > E_META_LEN_MAX)) {
             P->errors++; return;
         }
@@ -772,7 +827,9 @@ static ALWAYS_INLINE void handle_field(Parser *P, Table *cur,
         const char *vs = trim_l(val, val + val_len);
         const char *ve = trim_r(vs, val + val_len);
         bool bv;
-        if (!parse_bool(vs, (size_t)(ve - vs), &bv)) { P->errors++; return; }
+        if (UNLIKELY(!parse_bool(vs, (size_t)(ve - vs), &bv))) {
+            P->errors++; return;
+        }
         e = table_append(P, cur);
         e->key    = key;
         e->v.bits = bv ? 1 : 0;
@@ -835,10 +892,18 @@ static void parse_chunk_slow(Parser *P, const char *data, size_t size) {
         while (sp2 < le && *sp2 != ' ') sp2++;
         if (sp2 == le) { P->errors++; continue; }
 
-        handle_field(P, P->stack[P->stack_size - 1].table,
-                     ls,      (uint32_t)(sp1 - ls),
-                     sp1 + 1, (uint32_t)(sp2 - sp1 - 1),
-                     sp2 + 1, (uint32_t)(le - sp2 - 1));
+        if (UNLIKELY(sp2 - sp1 != 2)) { P->errors++; continue; }
+
+        char ty = sp1[1];
+        const char *val = sp2 + 1;
+        uint32_t val_len = (uint32_t)(le - sp2 - 1);
+        bool has_bs = false;
+        if (ty == 's' && val_len)
+            has_bs = memchr(val, '\\', val_len) != NULL;
+
+        handle_field_char(P, P->stack[P->stack_size - 1].table,
+                          ls, (uint32_t)(sp1 - ls),
+                          ty, val, val_len, has_bs);
     }
 }
 
@@ -853,6 +918,9 @@ static void parse_chunk_fast(Parser *P, const char *data, size_t size) {
 
     const __m256i nl_v = _mm256_set1_epi8('\n');
     const __m256i sp_v = _mm256_set1_epi8(' ');
+    const __m256i bs_v = _mm256_set1_epi8('\\');
+
+    Table *cur = P->stack[P->stack_size - 1].table;
 
     while (p + 64 <= end) {
         _mm_prefetch(p + 128, _MM_HINT_T0);
@@ -876,6 +944,7 @@ static void parse_chunk_fast(Parser *P, const char *data, size_t size) {
             }
             parse_chunk_slow(P, p, (size_t)(nl_real - p + 1));
             p = nl_real + 1;
+            cur = P->stack[P->stack_size - 1].table;
             continue;
         }
 
@@ -890,6 +959,12 @@ static void parse_chunk_fast(Parser *P, const char *data, size_t size) {
         uint32_t ws1 = (uint32_t)_mm256_movemask_epi8(
                            _mm256_cmpeq_epi8(_mm256_max_epu8(v1, sp_v), sp_v));
         uint64_t wsm = (uint64_t)ws0 | ((uint64_t)ws1 << 32);
+
+        uint32_t bs0 = (uint32_t)_mm256_movemask_epi8(
+                           _mm256_cmpeq_epi8(v0, bs_v));
+        uint32_t bs1 = (uint32_t)_mm256_movemask_epi8(
+                           _mm256_cmpeq_epi8(v1, bs_v));
+        uint64_t bsm = (uint64_t)bs0 | ((uint64_t)bs1 << 32);
 
         uint64_t nws_full = ~wsm;
 
@@ -922,6 +997,7 @@ static void parse_chunk_fast(Parser *P, const char *data, size_t size) {
                             sub->entries = NULL; sub->cap = 0; sub->count = 0;
                             stack_push(P, sub, p + ns,
                                        (uint32_t)(trail - ns + 1));
+                            cur = sub;
                         } else P->errors++;
                     }
                 } else if (UNLIKELY(c0 == '>')) {
@@ -932,9 +1008,10 @@ static void parse_chunk_fast(Parser *P, const char *data, size_t size) {
                         if (P->virtual_depth < P->start_depth)
                             P->outside_range = 1;
                         if (!P->outside_range) {
-                            if (trail == lead && P->stack_size > 1)
+                            if (trail == lead && P->stack_size > 1) {
                                 pop_and_insert(P);
-                            else P->errors++;
+                                cur = P->stack[P->stack_size - 1].table;
+                            } else P->errors++;
                         }
                     }
                 } else if (UNLIKELY(c0 == '#')) {
@@ -947,11 +1024,28 @@ static void parse_chunk_fast(Parser *P, const char *data, size_t size) {
                                         ~((1ULL << (s1 + 1)) - 1);
                         if (LIKELY(sp_b != 0)) {
                             int s2 = (int)TESSERA_CTZ64(sp_b);
-                            handle_field(P,
-                                         P->stack[P->stack_size - 1].table,
-                                         p + lead,   (uint32_t)(s1 - lead),
-                                         p + s1 + 1, (uint32_t)(s2 - s1 - 1),
-                                         p + s2 + 1, (uint32_t)(trail - s2));
+                            if (LIKELY(s2 < trail)) {
+                                if (UNLIKELY(s2 - s1 != 2)) {
+                                    P->errors++;
+                                } else {
+                                    char ty = p[s1 + 1];
+                                    bool has_bs = false;
+                                    if (ty == 's' && s2 < trail) {
+                                        uint64_t start =
+                                            (1ULL << (s2 + 1)) - 1;
+                                        uint64_t endm = (trail == 63) ? ~0ULL : ((1ULL << (trail + 1)) - 1);
+                                        has_bs = (bsm & (endm & ~start)) != 0;
+                                    }
+                                    handle_field_char(
+                                        P, cur,
+                                        p + lead, (uint32_t)(s1 - lead),
+                                        ty,
+                                        p + s2 + 1, (uint32_t)(trail - s2),
+                                        has_bs);
+                                }
+                            } else {
+                                P->errors++;
+                            }
                         } else P->errors++;
                     } else P->errors++;
                 }
@@ -1118,7 +1212,6 @@ struct Pool {
 #endif
 };
 
-/* Worker body — shared between POSIX and Windows thread wrappers. */
 static void worker_run(Worker *w) {
     Pool *pool = w->pool;
 
@@ -1137,6 +1230,7 @@ static void worker_run(Worker *w) {
 
         size_t start = pool->bounds[w->id];
         size_t end   = pool->bounds[w->id + 1];
+        w->P.chunk_end = pool->file_data + end;
 
         w->P.start_depth   = pool->depths[w->id];
         w->P.virtual_depth = w->P.start_depth;
@@ -1296,8 +1390,6 @@ static void *aligned_alloc_huge(size_t bytes) {
   #endif
     return p;
 #elif TESSERA_WIN32
-    /* _aligned_malloc returns memory that must be freed with
-     * _aligned_free (see tessera_aligned_free below). */
     return _aligned_malloc(rounded, align);
 #else
     return malloc(rounded);
