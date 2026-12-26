@@ -1,3 +1,6 @@
+# <img alt="banner" src="https://github.com/user-attachments/assets/916f77b2-c08f-48d4-9eeb-56d5fe743105" />
+
+
 # Tessera
 
 > [Rust](src/lib/) (reference) | [C](impl/c/) (fast) | [Lua](impl/tessera.lua) | [Go](impl/go/)
