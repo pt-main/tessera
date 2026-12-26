@@ -201,7 +201,7 @@
   typedef SRWLOCK             tessera_mutex_t;
   typedef CONDITION_VARIABLE  tessera_cond_t;
 
-  #define TESSERA_MUTEX_INIT(m)     ((m) = SRWLOCK_INIT)
+  #define TESSERA_MUTEX_INIT(m)     InitializeSRWLock(&(m))
   #define TESSERA_MUTEX_LOCK(m)     AcquireSRWLockExclusive(&(m))
   #define TESSERA_MUTEX_UNLOCK(m)   ReleaseSRWLockExclusive(&(m))
   #define TESSERA_COND_INIT(c)      InitializeConditionVariable(&(c))
@@ -276,6 +276,8 @@ static int map_file(MappedFile *m, const char *path) {
         return -1;
     }
     m->size = (size_t)sz.QuadPart;
+    m->hMap = NULL;
+    if (m->size == 0) return 0;
     m->hMap  = CreateFileMappingA(m->hFile, NULL, PAGE_READONLY, 0, 0, NULL);
     if (m->hMap == NULL) {
         CloseHandle(m->hFile);
@@ -1296,8 +1298,7 @@ static void *aligned_alloc_huge(size_t bytes) {
 #elif TESSERA_WIN32
     /* _aligned_malloc returns memory that must be freed with
      * _aligned_free (see tessera_aligned_free below). */
-    void *p = _aligned_malloc(rounded, align);
-    return p ? p : malloc(bytes);
+    return _aligned_malloc(rounded, align);
 #else
     return malloc(rounded);
 #endif
