@@ -50,7 +50,7 @@ Tessera - простой портируемый язык хранения дан
 | `b` | `Vec<u8>` | `base64::engine::general_purpose::STANDARD.decode` | Стандартный Base64 с padding `=`. Пробелы внутри значения не допускаются. Ошибка - `BadBase64`. |
 | `l` | `bool` | сравнение со строкой | `true` / `false` / `1` / `0`. Значение обрезается по краям. Иные значения - `InvalidBool`. |
 
-### Escape в `f`
+### Escape в `s`
 
 | Escape | Значение |
 | :- | :- |

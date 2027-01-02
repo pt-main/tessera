@@ -50,7 +50,7 @@ The syntax of the language is minimal and very simple, which allows all processi
 | `b` | `Vec<u8>` | `base64::engine::general_purpose::STANDARD.decode` | Standard Base64 with padding `=`. Spaces inside the value are not allowed. Error — `BadBase64`. |
 | `l` | `bool` | comparison with string | `true` / `false` / `1` / `0`. The value is trimmed at the edges. Other values — `InvalidBool`. |
 
-### Escape in `f`
+### Escape in `s`
 
 | Escape | Value |
 | :- | :- |
